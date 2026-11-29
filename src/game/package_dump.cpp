@@ -1,6 +1,8 @@
 // Package dumper: saves loaded packages through the game's own UObject::SavePackage (sub_00063E97), the call the
 // retail SaveGame makes for the level (sub_001D4266: SavePackage(GLevel->Outer, GLevel, 0, file, GError, NULL)).
-// Off unless <exe>/hdd/dump_packages.txt exists; it is read once in play and renamed .done. Each line names a
+// Off unless <exe>/hdd/dump_packages.txt exists; it is read once in play and renamed .done. Saved files are moved
+// to hdd/dumps (Z: is cleared at boot). "inspect <name> [bytes hex]" and "mem <va hex> <size hex>" write raw object
+// or guest memory to hdd/mem_*.bin. Each other line names a
 // package to save ("level" for the loaded map's package, "*" for every top level package), optionally followed by the
 // top level flags in hex. Files go to Z:\dump_<name hash>.u (.unr for the level).
 // This build keeps no name strings, so saved packages carry name hashes (game/unreal.h) in place of a name table.
@@ -110,8 +112,41 @@ void Dump(X86Context& ctx, uint32_t level, const std::vector<std::string>& reque
             if (it.package == package) return;
         items.push_back({std::move(want), package, forced, is_level});
     };
+    auto out_dir = app::ExeDir() / "hdd";
+    auto write_mem = [&](const std::string& tag, uint32_t va, uint32_t size) {
+        if (!Readable(va, size)) {
+            LOGR("package dump: %s %08X+%X not readable", tag.c_str(), va, size);
+            return;
+        }
+        char file[96];
+        std::snprintf(file, sizeof(file), "mem_%s_%08X.bin", tag.c_str(), va);
+        std::ofstream(out_dir / file, std::ios::binary).write(reinterpret_cast<const char*>(HostPtr(va)), size);
+        LOGR("package dump: wrote %s (%u bytes)", file, size);
+    };
     for (const std::string& line : request) {
         std::string want = line.substr(0, line.find(' '));
+        std::string rest = line.size() > want.size() ? line.substr(want.size() + 1) : "";
+        // "inspect <object name> [bytes]": every object of that name, raw, with its class name hash in the log
+        if (want == "inspect") {
+            std::string name = rest.substr(0, rest.find(' '));
+            uint32_t size = rest.size() > name.size() ? uint32_t(std::stoul(rest.substr(name.size() + 1), nullptr, 16)) : 0x200;
+            for (uint32_t i = 0, h = game::unreal::Name(name); i < num; i++) {
+                uint32_t o = R32(data + i * 4);
+                if (!o || R32(o + kName) != h) continue;
+                uint32_t cls = R32(o + kClass);
+                LOGR("package dump: inspect %s = %08X class %08X (hash %08X) outer %08X", name.c_str(), o, cls,
+                     cls ? R32(cls + kName) : 0, R32(o + kOuter));
+                write_mem(name, o, size);
+            }
+            continue;
+        }
+        // "mem <address hex> <size hex>"
+        if (want == "mem") {
+            uint32_t va = uint32_t(std::stoul(rest, nullptr, 16));
+            uint32_t size = uint32_t(std::stoul(rest.substr(rest.find(' ') + 1), nullptr, 16));
+            write_mem("raw", va, size);
+            continue;
+        }
         uint32_t forced = line.size() > want.size() ? uint32_t(std::stoul(line.substr(want.size() + 1), nullptr, 16)) : 0;
         if (want == "*") {
             if (level_package) add("level", level_package, 0, true);
@@ -175,6 +210,13 @@ void Dump(X86Context& ctx, uint32_t level, const std::vector<std::string>& reque
         std::snprintf(file, sizeof(file), "Z:\\dump_%08X.%s", name, is_level ? "unr" : "u");
         LOGR("package dump: saving %s to %s (base %08X, flags %X)", want.c_str(), file, base, flags);
         uint32_t ok = Save(ctx, package, base, flags, file);
+        // Z: is the utility drive cache, which the game clears at boot: keep the file in hdd/dumps
+        if (ok) {
+            std::error_code ec;
+            std::filesystem::create_directories(out_dir / "dumps", ec);
+            std::filesystem::rename(out_dir / "Z" / (file + 3), out_dir / "dumps" / (file + 3), ec);
+            if (ec) LOGR("package dump: could not move %s to hdd/dumps (%s)", file + 3, ec.message().c_str());
+        }
         LOGR("package dump: %s %s", want.c_str(), ok ? "saved" : "FAILED");
     }
 }
