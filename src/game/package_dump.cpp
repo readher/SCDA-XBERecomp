@@ -1,7 +1,8 @@
 // Package dumper: saves loaded packages through the game's own UObject::SavePackage (sub_00063E97), the call the
 // retail SaveGame makes for the level (sub_001D4266: SavePackage(GLevel->Outer, GLevel, 0, file, GError, NULL)).
 // Off unless <exe>/hdd/dump_packages.txt exists; it is read once in play and renamed .done. Each line names a
-// package to save ("level" for the loaded map's package), optionally followed by the top level flags in hex. Files go to Z:\dump_<name hash>.u (.unr for the level).
+// package to save ("level" for the loaded map's package, "*" for every top level package), optionally followed by the
+// top level flags in hex. Files go to Z:\dump_<name hash>.u (.unr for the level).
 // This build keeps no name strings, so saved packages carry name hashes (game/unreal.h) in place of a name table.
 #include <atomic>
 #include <filesystem>
@@ -96,14 +97,38 @@ void Dump(X86Context& ctx, uint32_t level, const std::vector<std::string>& reque
     uint32_t data = R32(g_objects), num = R32(g_objects + 4), package_class = R32(kPackageClass);
     LOGR("package dump: GObjObjects at %08X, %u slots, UPackage class %08X, level %08X", g_objects, num,
          package_class, level);
+    // "<package> [top level flags hex]", "level", or "*": every top level package (the level's through "level")
+    struct Item {
+        std::string want;
+        uint32_t package, forced;
+        bool is_level;
+    };
+    std::vector<Item> items;
+    uint32_t level_package = level ? R32(level + kOuter) : 0;
+    auto add = [&](std::string want, uint32_t package, uint32_t forced, bool is_level) {
+        for (const Item& it : items)
+            if (it.package == package) return;
+        items.push_back({std::move(want), package, forced, is_level});
+    };
     for (const std::string& line : request) {
-        // "<package> [top level flags hex]"
         std::string want = line.substr(0, line.find(' '));
         uint32_t forced = line.size() > want.size() ? uint32_t(std::stoul(line.substr(want.size() + 1), nullptr, 16)) : 0;
+        if (want == "*") {
+            if (level_package) add("level", level_package, 0, true);
+            for (uint32_t i = 0; i < num; i++) {
+                uint32_t o = R32(data + i * 4);
+                if (o && o != level_package && !R32(o + kOuter) && IsA(o, package_class)) {
+                    char label[16];
+                    std::snprintf(label, sizeof(label), "#%08X", R32(o + kName));
+                    add(label, o, forced, false);
+                }
+            }
+            continue;
+        }
         bool is_level = want == "level";
         uint32_t package = 0;
         if (is_level) {
-            package = level ? R32(level + kOuter) : 0;
+            package = level_package;
         } else {
             uint32_t name = game::unreal::Name(want);
             for (uint32_t i = 0; i < num && !package; i++) {
@@ -115,6 +140,13 @@ void Dump(X86Context& ctx, uint32_t level, const std::vector<std::string>& reque
             LOGR("package dump: %s not loaded", want.c_str());
             continue;
         }
+        add(want, package, forced, is_level);
+    }
+    LOGR("package dump: %zu packages to save", items.size());
+    for (const Item& item : items) {
+        const std::string& want = item.want;
+        uint32_t package = item.package, forced = item.forced;
+        bool is_level = item.is_level;
         // flag histogram over the package's objects: which top level flags this build uses
         uint32_t count = 0, bits[32] = {};
         for (uint32_t i = 0; i < num; i++) {
