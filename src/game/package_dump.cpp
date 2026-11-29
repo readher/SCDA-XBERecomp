@@ -1,7 +1,7 @@
 // Package dumper: saves loaded packages through the game's own UObject::SavePackage (sub_00063E97), the call the
 // retail SaveGame makes for the level (sub_001D4266: SavePackage(GLevel->Outer, GLevel, 0, file, GError, NULL)).
 // Off unless <exe>/hdd/dump_packages.txt exists; it is read once in play and renamed .done. Each line names a
-// package to save ("level" for the loaded map's package). Files go to Z:\dump_<name hash>.u (.unr for the level).
+// package to save ("level" for the loaded map's package), optionally followed by the top level flags in hex. Files go to Z:\dump_<name hash>.u (.unr for the level).
 // This build keeps no name strings, so saved packages carry name hashes (game/unreal.h) in place of a name table.
 #include <atomic>
 #include <filesystem>
@@ -96,7 +96,10 @@ void Dump(X86Context& ctx, uint32_t level, const std::vector<std::string>& reque
     uint32_t data = R32(g_objects), num = R32(g_objects + 4), package_class = R32(kPackageClass);
     LOGR("package dump: GObjObjects at %08X, %u slots, UPackage class %08X, level %08X", g_objects, num,
          package_class, level);
-    for (const std::string& want : request) {
+    for (const std::string& line : request) {
+        // "<package> [top level flags hex]"
+        std::string want = line.substr(0, line.find(' '));
+        uint32_t forced = line.size() > want.size() ? uint32_t(std::stoul(line.substr(want.size() + 1), nullptr, 16)) : 0;
         bool is_level = want == "level";
         uint32_t package = 0;
         if (is_level) {
@@ -128,7 +131,7 @@ void Dump(X86Context& ctx, uint32_t level, const std::vector<std::string>& reque
              hist.c_str());
         uint32_t base = 0, flags = 0;
         if (!is_level) {
-            flags = bits[19] ? kRfStandalone : bits[2] ? kRfPublic : 0;
+            flags = forced ? forced : bits[19] ? kRfStandalone : bits[2] ? kRfPublic : 0;
             if (!flags) {
                 LOGR("package dump: %s has no public or standalone objects, skipped", want.c_str());
                 continue;

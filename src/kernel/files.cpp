@@ -553,10 +553,20 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
             std::string target = ReadAnsiString(in + 8);
             std::string host = ResolvePath(target, root);
             if (host.empty()) return kObjectPathNotFound;
-            if (f->fp) std::fflush(f->fp);
+            // Windows will not rename a file the C runtime holds open (MoveFile opens its source first): close it
+            // across the rename and reopen it under the new name; the handle keeps its own position (pos)
+            bool was_open = f->fp != nullptr;
+            if (was_open) {
+                std::fclose(f->fp);
+                f->fp = nullptr;
+            }
             fs::rename(f->host, host, ec);
+            if (!ec) f->host = host;
+            if (was_open) {
+                f->fp = std::fopen(f->host.string().c_str(), "r+b");
+                if (!f->fp) f->fp = std::fopen(f->host.string().c_str(), "rb");
+            }
             if (ec) return kAccessDenied;
-            f->host = host;
             break;
         }
         case 4:  // basic, times and attributes are not kept
