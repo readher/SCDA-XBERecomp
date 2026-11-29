@@ -51,8 +51,17 @@ void Init(const std::string& dir, const std::string& prefix, bool append) {
 
 const std::string& Path() { return g_path; }
 
+// SCDA_VERBOSE_LOG=1 keeps a release build's info and warning lines too, each flushed (a crash keeps them)
+static bool Forced() {
+    static const bool forced = [] {
+        const char* v = std::getenv("SCDA_VERBOSE_LOG");
+        return v && *v == '1';
+    }();
+    return forced;
+}
+
 void Write(Level lv, const char* fmt, ...) {
-    if (!kVerbose && lv < Level::Error) return;
+    if (!kVerbose && !Forced() && lv < Level::Error) return;
     char msg[4096];
     va_list ap;
     va_start(ap, fmt);
@@ -68,7 +77,7 @@ void Write(Level lv, const char* fmt, ...) {
     n = std::min(n, int(sizeof(line)) - 1);
     if (g_file) {
         std::fwrite(line, 1, size_t(n), g_file);
-        if (lv >= Level::Warn) std::fflush(g_file);
+        if (lv >= Level::Warn || Forced()) std::fflush(g_file);
     }
     std::fwrite(line, 1, size_t(n), stderr);
 }
