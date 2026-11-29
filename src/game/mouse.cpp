@@ -25,6 +25,7 @@ void WhistleKeys(X86Context& ctx, uint32_t viewport);  // whistle.cpp
 void KeypadKeys(X86Context& ctx, uint32_t viewport, bool menu, bool net);  // keypad.cpp
 void GoalsTab(X86Context& ctx, uint32_t tab);  // opsat.cpp
 void QuickSaveKeys(X86Context& ctx, uint32_t viewport, bool menu);  // quick_save.cpp
+void PackageDumpTick(X86Context& ctx, uint32_t engine, bool menu);  // package_dump.cpp
 void MenuTick(X86Context& ctx);     // options_menu.cpp
 void MenuPlace(X86Context& ctx);    // options_menu.cpp
 bool BlankRow(uint32_t list, int row);  // options_menu.cpp
@@ -362,6 +363,7 @@ X86_FUNC(sub_0004B525) {
     if (!net) game::WhistleKeys(ctx, viewport);
     game::KeypadKeys(ctx, viewport, menu, net);
     game::QuickSaveKeys(ctx, viewport, menu);
+    game::PackageDumpTick(ctx, engine, menu);
     if (input::TakeEvent(input::KeyEvent::Reload) && !menu) game::QueueCommand("Reload", game::Route::Player);
     // exec Interact calls ProcessInteract straight, past the interaction list: s_Carry's puts the body down
     if (input::TakeEvent(input::KeyEvent::DropBody) && !menu) game::QueueCommand("Interact", game::Route::Player);
