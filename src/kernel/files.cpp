@@ -456,6 +456,9 @@ KERNEL_EXPORT(219, NtReadFile, 8) {
         n = len ? std::fread(HostPtr(buf), 1, len, f->fp) : 0;
     }
     f->pos = pos + n;
+    if (len && n < len)
+        LOG_FIRST(64, "NtReadFile: %s short read at %llu, %u wanted, %zu read", f->xbox.c_str(),
+                  static_cast<unsigned long long>(pos), len, n);
     if (len && !n) {
         IoStatus(iosb, kEndOfFile, 0);
         Complete(event, apc, apc_ctx, iosb);
@@ -537,6 +540,12 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
     switch (cls) {
         case 14:  // position
             f->pos = R64(in);
+            if (!f->entry && !f->dir) {
+                uint64_t size = fs::file_size(f->host, ec);
+                if (!ec && f->pos > size)
+                    LOG_FIRST(64, "NtSetInformationFile: %s position %llu past its end %llu", f->xbox.c_str(),
+                              static_cast<unsigned long long>(f->pos), static_cast<unsigned long long>(size));
+            }
             break;
         case 19:  // allocation
         case 20:  // end of file

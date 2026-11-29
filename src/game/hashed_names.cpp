@@ -4,6 +4,7 @@
 // the linker's name map, which such a package does not have. Here a linker with an empty name map always reads the
 // hash, so dumped packages load as plain packages too (LINEARSAVE, non-linear loading). Packages with a name table,
 // every retail one, take the original path.
+#include "core/log.h"
 #include "xdk/hle.h"
 
 using namespace kernel;
@@ -27,6 +28,7 @@ X86_FUNC(sub_0007E03B) {
     ctx.ecx = reader;
     CallGuest(ctx, R32(R32(reader) + kSerialize), {name, 4});
     ctx.esp = esp;
+    LOG_FIRST(64, "hashed names: archive %08X read %08X", ar, R32(name));
     ctx.eax = ar;
     ctx.esp += 8;  // ret 4
 }
