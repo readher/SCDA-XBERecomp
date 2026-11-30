@@ -1,0 +1,183 @@
+// Read tracer for linear (.lin) loading. Off unless SCDA_LIN_TRACE is set: 1 coalesces contiguous reads, 2 logs
+// every Serialize call. Writes <exe>/hdd/lin_trace.bin, fixed 48-byte records (12 x u32, little endian):
+//   1 OPEN    reader, total size, name length, then the UTF-8 name padded to 4 bytes after the record
+//   2 READ    reader, flat pos, len, calls, first u32 read, depth
+//   3 BEGIN   reader, flat pos, object, name hash, class name hash, export index, serial size, package name hash, depth,
+//             linker, loader
+//   4 END     reader, flat pos, object, depth
+// The linker's loader ([+0x450]) is a per-linker wrapper, so BEGIN/END take the reader and position of the last
+// CompressedFileReader that served a read.
+//   5 CLOSE   reader, flat pos
+// Hooks: FFileManagerXbox::CreateFileReader (sub_0004023A) names each reader; CompressedFileReader::Serialize
+// (sub_00040821, the flat position is this+0x48 and is bumped by len on entry) and its destructor (sub_00040B00);
+// ULinkerLoad::Preload (sub_0007DF51, ecx = the linker's FArchive part, reader at +0x450, export map data at -0x20,
+// 0x24-byte entries, serial size at +0x14). Preload recurses, so BEGIN/END nest and an export's bytes can be split.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "app/app.h"
+#include "core/log.h"
+#include "xdk/hle.h"
+
+using namespace kernel;
+
+namespace {
+
+constexpr size_t kRec = 12;
+enum : uint32_t { kOpen = 1, kRead = 2, kBegin = 3, kEnd = 4, kClose = 5 };
+constexpr uint32_t kCompressedVtbl = 0x4F6940, kPos = 0x48, kSize = 0x44;
+constexpr uint32_t kReader = 0x450, kExportData = 0x20, kExportSize = 0x24, kSerialSize = 0x14;
+constexpr uint32_t kObjLinker = 0x10, kObjIndex = 0x14, kObjOuter = 0x18, kObjFlags = 0x1C, kObjName = 0x20,
+                   kObjClass = 0x24, kNeedLoad = 0x200;
+
+struct Trace {
+    std::mutex m;
+    FILE* f = nullptr;
+    int mode = -1;
+    int depth = 0;
+    std::vector<uint32_t> buf;
+    uint32_t run[kRec] = {};  // pending coalesced READ
+    uint32_t last = 0;        // last CompressedFileReader read from
+    bool pending = false;
+
+    bool On() {
+        if (mode < 0) {
+            const char* v = std::getenv("SCDA_LIN_TRACE");
+            mode = v ? std::atoi(v) : 0;
+            if (mode) {
+                auto path = app::ExeDir() / "hdd" / "lin_trace.bin";
+                f = _wfopen(path.c_str(), L"wb");
+                if (!f) mode = 0;
+                LOGR("lin trace: mode %d -> %s", mode, f ? "hdd/lin_trace.bin" : "open FAILED");
+            }
+        }
+        return mode > 0;
+    }
+    void Put(std::initializer_list<uint32_t> v) {
+        uint32_t r[kRec] = {};
+        size_t i = 0;
+        for (uint32_t x : v) r[i++] = x;
+        buf.insert(buf.end(), r, r + kRec);
+    }
+    void FlushRun() {
+        if (pending) buf.insert(buf.end(), run, run + kRec);
+        pending = false;
+    }
+    void Write() {
+        FlushRun();
+        if (!buf.empty()) fwrite(buf.data(), 4, buf.size(), f);
+        buf.clear();
+        fflush(f);
+    }
+    void Read(uint32_t reader, uint32_t pos, uint32_t len, uint32_t first) {
+        if (mode == 1 && pending && run[1] == reader && run[2] + run[3] == pos && run[6] == uint32_t(depth)) {
+            run[3] += len;
+            run[4]++;
+            return;
+        }
+        FlushRun();
+        uint32_t r[kRec] = {kRead, reader, pos, len, 1, first, uint32_t(depth)};
+        std::copy(r, r + kRec, run);
+        pending = true;
+        if (mode == 2) FlushRun();
+        if (buf.size() > (1u << 18)) Write();
+    }
+};
+
+Trace g;
+
+uint32_t PackageName(uint32_t obj) {
+    uint32_t p = obj;
+    for (int i = 0; i < 64 && R32(p + kObjOuter); i++) p = R32(p + kObjOuter);
+    return R32(p + kObjName);
+}
+
+}  // namespace
+
+// FArchive* FFileManagerXbox::CreateFileReader(const wchar_t* name, DWORD flags, FOutputDevice* error), ret 0xC
+X86_EXTERN_FUNC(__imp__sub_0004023A);
+X86_FUNC(sub_0004023A) {
+    uint32_t name = R32(ctx.esp + 4);
+    __imp__sub_0004023A(ctx, base);
+    uint32_t reader = ctx.eax;
+    if (!reader || R32(reader) != kCompressedVtbl) return;
+    std::lock_guard l(g.m);
+    if (!g.On()) return;
+    std::string s;
+    for (uint32_t p = name; p && s.size() < 512; p += 2) {
+        uint16_t c = R16(p);
+        if (!c) break;
+        s += c < 0x80 ? char(c) : '?';
+    }
+    g.FlushRun();
+    g.Put({kOpen, reader, R32(reader + kSize), uint32_t(s.size())});
+    s.resize((s.size() + 3) & ~size_t(3), '\0');
+    for (size_t i = 0; i < s.size(); i += 4) {
+        uint32_t w;
+        memcpy(&w, s.data() + i, 4);
+        g.buf.push_back(w);
+    }
+    g.Write();
+}
+
+// void CompressedFileReader::Serialize(void* data, int len), ret 8
+X86_EXTERN_FUNC(__imp__sub_00040821);
+X86_FUNC(sub_00040821) {
+    uint32_t reader = ctx.ecx, data = R32(ctx.esp + 4), len = R32(ctx.esp + 8), pos = R32(reader + kPos);
+    __imp__sub_00040821(ctx, base);
+    std::lock_guard l(g.m);
+    if (!g.On()) return;
+    g.last = reader;
+    uint32_t first = 0;
+    for (uint32_t i = 0; i < len && i < 4; i++) first |= uint32_t(G<uint8_t>(data + i)) << (8 * i);
+    g.Read(reader, pos, len, first);
+    if (pos + len >= R32(reader + kSize)) g.Write();
+}
+
+// CompressedFileReader scalar deleting destructor, ret 4
+X86_EXTERN_FUNC(__imp__sub_00040B00);
+X86_FUNC(sub_00040B00) {
+    {
+        std::lock_guard l(g.m);
+        if (g.On()) {
+            g.FlushRun();
+            g.Put({kClose, ctx.ecx, R32(ctx.ecx + kPos)});
+            g.Write();
+        }
+    }
+    __imp__sub_00040B00(ctx, base);
+}
+
+// void ULinkerLoad::Preload(UObject*), thiscall on the FArchive part, ret 4
+X86_EXTERN_FUNC(__imp__sub_0007DF51);
+X86_FUNC(sub_0007DF51) {
+    uint32_t ar = ctx.ecx, obj = R32(ctx.esp + 4);
+    bool loads = false;
+    uint32_t loader = R32(ar + kReader), reader = 0;
+    {
+        std::lock_guard l(g.m);
+        if (g.On() && obj && R32(obj + kObjLinker) == ar - 0xAC && (R32(obj + kObjFlags) & kNeedLoad)) {
+            loads = true;
+            uint32_t idx = R32(obj + kObjIndex);
+            uint32_t exp = R32(ar - kExportData) + idx * kExportSize;
+            uint32_t cls = R32(obj + kObjClass);
+            reader = g.last;
+            g.FlushRun();
+            g.Put({kBegin, reader, reader ? R32(reader + kPos) : 0, obj, R32(obj + kObjName), cls ? R32(cls + kObjName) : 0, idx,
+                   R32(exp + kSerialSize), PackageName(obj), uint32_t(g.depth), ar - 0xAC, loader});
+            g.depth++;
+        }
+    }
+    __imp__sub_0007DF51(ctx, base);
+    if (!loads) return;
+    std::lock_guard l(g.m);
+    g.depth--;
+    g.FlushRun();
+    reader = g.last;
+    g.Put({kEnd, reader, reader ? R32(reader + kPos) : 0, obj, uint32_t(g.depth)});
+    if (g.depth == 0) g.Write();
+}
