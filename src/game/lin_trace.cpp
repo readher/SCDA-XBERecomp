@@ -10,6 +10,8 @@
 //   5 CLOSE   reader, flat pos
 //   6 LAZY    reader, flat pos, lazy array, SavedPos, caller, owner object, owner name hash, owner class hash, mip
 //             index, depth (TLazyArray::Load, sub_001DEEA1; owner = the object whose Mips TArray at +0xB8 holds it)
+//   7 CREATE  reader, flat pos, linker, export index, object, name hash, class name hash, package name hash, depth
+//             (ULinkerLoad::CreateExport, sub_0007ED9A, logged only when it constructs the object)
 // Hooks: FFileManagerXbox::CreateFileReader (sub_0004023A) names each reader; CompressedFileReader::Serialize
 // (sub_00040821, the flat position is this+0x48 and is bumped by len on entry) and its destructor (sub_00040B00);
 // ULinkerLoad::Preload (sub_0007DF51, ecx = the linker's FArchive part, reader at +0x450, export map data at -0x20,
@@ -31,7 +33,7 @@ using namespace kernel;
 namespace {
 
 constexpr size_t kRec = 12;
-enum : uint32_t { kOpen = 1, kRead = 2, kBegin = 3, kEnd = 4, kClose = 5, kLazy = 6 };
+enum : uint32_t { kOpen = 1, kRead = 2, kBegin = 3, kEnd = 4, kClose = 5, kLazy = 6, kCreate = 7 };
 constexpr uint32_t kGObjObjects = 0x6012D4, kMips = 0xB8, kMipSize = 0x24, kMipLazy = 0xC;
 constexpr uint32_t kCompressedVtbl = 0x4F6940, kPos = 0x48, kSize = 0x44;
 constexpr uint32_t kReader = 0x450, kExportData = 0x20, kExportSize = 0x24, kSerialSize = 0x14;
@@ -243,4 +245,22 @@ X86_FUNC(sub_001DEEA1) {
         }
     }
     __imp__sub_001DEEA1(ctx, base);
+}
+
+// UObject* ULinkerLoad::CreateExport(int index), thiscall on the linker object, ret 4. Export map data at +0x8C
+// (the FArchive part's -0x20), 0x24-byte entries with _Object at +0x1C.
+X86_EXTERN_FUNC(__imp__sub_0007ED9A);
+X86_FUNC(sub_0007ED9A) {
+    uint32_t linker = ctx.ecx, index = R32(ctx.esp + 4);
+    uint32_t entry = R32(linker + 0x8C) + index * kExportSize;
+    bool fresh = R32(entry + 0x1C) == 0;
+    __imp__sub_0007ED9A(ctx, base);
+    uint32_t obj = ctx.eax;
+    if (!fresh || !obj) return;
+    std::lock_guard l(g.m);
+    if (!g.On()) return;
+    uint32_t cls = R32(obj + kObjClass);
+    g.FlushRun();
+    g.Put({kCreate, g.last, g.last ? R32(g.last + kPos) : 0, linker, index, obj, R32(obj + kObjName),
+           cls ? R32(cls + kObjName) : 0, PackageName(obj), uint32_t(g.depth)});
 }
