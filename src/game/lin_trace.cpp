@@ -12,6 +12,7 @@
 // (sub_00040821, the flat position is this+0x48 and is bumped by len on entry) and its destructor (sub_00040B00);
 // ULinkerLoad::Preload (sub_0007DF51, ecx = the linker's FArchive part, reader at +0x450, export map data at -0x20,
 // 0x24-byte entries, serial size at +0x14). Preload recurses, so BEGIN/END nest and an export's bytes can be split.
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +43,8 @@ struct Trace {
     std::vector<uint32_t> buf;
     uint32_t run[kRec] = {};  // pending coalesced READ
     uint32_t last = 0;        // last CompressedFileReader read from
+    uint32_t reads = 0;
+    std::chrono::steady_clock::time_point flushed;
     bool pending = false;
 
     bool On() {
@@ -72,6 +75,7 @@ struct Trace {
         if (!buf.empty()) fwrite(buf.data(), 4, buf.size(), f);
         buf.clear();
         fflush(f);
+        flushed = std::chrono::steady_clock::now();
     }
     void Read(uint32_t reader, uint32_t pos, uint32_t len, uint32_t first) {
         if (mode == 1 && pending && run[1] == reader && run[2] + run[3] == pos && run[6] == uint32_t(depth)) {
@@ -84,7 +88,8 @@ struct Trace {
         std::copy(r, r + kRec, run);
         pending = true;
         if (mode == 2) FlushRun();
-        if (buf.size() > (1u << 18)) Write();
+        if (buf.size() > (1u << 18) || (++reads % 4096 == 0 && std::chrono::steady_clock::now() - flushed > std::chrono::seconds(1)))
+            Write();
     }
 };
 
@@ -135,7 +140,6 @@ X86_FUNC(sub_00040821) {
     uint32_t first = 0;
     for (uint32_t i = 0; i < len && i < 4; i++) first |= uint32_t(G<uint8_t>(data + i)) << (8 * i);
     g.Read(reader, pos, len, first);
-    if (pos + len >= R32(reader + kSize)) g.Write();
 }
 
 // CompressedFileReader scalar deleting destructor, ret 4
