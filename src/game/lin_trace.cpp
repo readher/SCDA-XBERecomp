@@ -16,12 +16,14 @@
 // (sub_00040821, the flat position is this+0x48 and is bumped by len on entry) and its destructor (sub_00040B00);
 // ULinkerLoad::Preload (sub_0007DF51, ecx = the linker's FArchive part, reader at +0x450, export map data at -0x20,
 // 0x24-byte entries, serial size at +0x14). Preload recurses, so BEGIN/END nest and an export's bytes can be split.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "app/app.h"
@@ -100,6 +102,60 @@ struct Trace {
 
 Trace g;
 
+// Seek mode (SCDA_LIN_SEEK=<index file>): one .lin is served from a host copy of its flat stream through our own
+// cursor, and ULinkerLoad::Preload moves that cursor to the export's offset from the index and back afterwards, so
+// export data can sit anywhere in the stream (retail linear loading ignores Seek and reads blind). Reads outside any
+// Preload (head, Havok trailer, package tables, CPU texture mips at EndLoad) stay sequential. Index file, text:
+//   flat <host path of the flat stream>
+//   lin <file name substring, matched case-insensitively against opened .lin names>
+//   <package name hash hex> <export index> <flat offset>     one line per export with data
+// An indexed export's own bytes must be contiguous (nested Preloads seek away and come back).
+struct Seek {
+    bool init = false, on = false;
+    std::string lin;
+    std::vector<uint8_t> flat;
+    std::unordered_map<uint64_t, uint32_t> at;
+    std::unordered_map<uint32_t, uint32_t> cursor;  // reader -> flat position
+    uint32_t active = 0;                             // the open seek-mode reader, if any
+    uint32_t hits = 0, misses = 0;
+
+    void Init() {
+        if (init) return;
+        init = true;
+        const char* v = std::getenv("SCDA_LIN_SEEK");
+        if (!v || !*v) return;
+        FILE* f = fopen(v, "r");
+        if (!f) { LOGR("lin seek: cannot open index %s", v); return; }
+        char line[1024];
+        std::string flat_path;
+        while (fgets(line, sizeof line, f)) {
+            std::string s(line);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (s.rfind("flat ", 0) == 0) flat_path = s.substr(5);
+            else if (s.rfind("lin ", 0) == 0) {
+                lin = s.substr(4);
+                for (auto& c : lin) c = char(tolower(uint8_t(c)));
+            } else {
+                unsigned pkg = 0, idx = 0, off = 0;
+                if (sscanf(s.c_str(), "%x %u %u", &pkg, &idx, &off) == 3) at[(uint64_t(pkg) << 32) | idx] = off;
+            }
+        }
+        fclose(f);
+        FILE* ff = fopen(flat_path.c_str(), "rb");
+        if (!ff) { LOGR("lin seek: cannot open flat %s", flat_path.c_str()); return; }
+        fseek(ff, 0, SEEK_END);
+        flat.resize(size_t(ftell(ff)));
+        fseek(ff, 0, SEEK_SET);
+        size_t got = fread(flat.data(), 1, flat.size(), ff);
+        fclose(ff);
+        on = got == flat.size() && !lin.empty();
+        LOGR("lin seek: %s, %zu exports indexed, flat %zu bytes, lin '%s'", on ? "ON" : "FAILED", at.size(), flat.size(),
+             lin.c_str());
+    }
+};
+
+Seek gs;
+
 uint32_t PackageName(uint32_t obj) {
     uint32_t p = obj;
     for (int i = 0; i < 64 && R32(p + kObjOuter); i++) p = R32(p + kObjOuter);
@@ -131,13 +187,23 @@ X86_FUNC(sub_0004023A) {
     uint32_t reader = ctx.eax;
     if (!reader || R32(reader) != kCompressedVtbl) return;
     std::lock_guard l(g.m);
-    if (!g.On()) return;
     std::string s;
     for (uint32_t p = name; p && s.size() < 512; p += 2) {
         uint16_t c = R16(p);
         if (!c) break;
         s += c < 0x80 ? char(c) : '?';
     }
+    gs.Init();
+    if (gs.on) {
+        std::string low = s;
+        for (auto& c : low) c = char(tolower(uint8_t(c)));
+        if (low.find(gs.lin) != std::string::npos) {
+            gs.cursor[reader] = 0;
+            gs.active = reader;
+            LOGR("lin seek: serving %s (reader %08X) from the host flat stream", s.c_str(), reader);
+        }
+    }
+    if (!g.On()) return;
     g.FlushRun();
     g.Put({kOpen, reader, R32(reader + kSize), uint32_t(s.size()), caller});
     s.resize((s.size() + 3) & ~size_t(3), '\0');
@@ -154,7 +220,25 @@ X86_EXTERN_FUNC(__imp__sub_00040821);
 X86_FUNC(sub_00040821) {
     uint32_t reader = ctx.ecx, data = R32(ctx.esp + 4), len = R32(ctx.esp + 8), pos = R32(reader + kPos),
              caller = R32(ctx.esp);
-    __imp__sub_00040821(ctx, base);
+    bool served = false;
+    {
+        std::lock_guard l(g.m);
+        auto it = gs.cursor.find(reader);
+        if (it != gs.cursor.end()) {
+            pos = it->second;
+            uint32_t n = pos < gs.flat.size() ? uint32_t(std::min<size_t>(len, gs.flat.size() - pos)) : 0;
+            if (n) std::memcpy(g_base + data, gs.flat.data() + pos, n);
+            if (n < len) {
+                std::memset(g_base + data + n, 0, len - n);
+                LOGR("lin seek: read past the end, @%u +%u", pos, len);
+            }
+            it->second = pos + len;
+            W32(reader + kPos, pos + len);
+            served = true;
+        }
+    }
+    if (served) ctx.esp += 12;  // ret 8
+    else __imp__sub_00040821(ctx, base);
     std::lock_guard l(g.m);
     if (!g.On()) return;
     g.last = reader;
@@ -174,6 +258,11 @@ X86_EXTERN_FUNC(__imp__sub_00040B00);
 X86_FUNC(sub_00040B00) {
     {
         std::lock_guard l(g.m);
+        if (gs.cursor.erase(ctx.ecx)) {
+            LOGR("lin seek: reader %08X closed at %u (preload seeks %u, exports not in the index %u)", ctx.ecx,
+                 R32(ctx.ecx + kPos), gs.hits, gs.misses);
+            if (gs.active == ctx.ecx) gs.active = 0;
+        }
         if (g.On()) {
             g.FlushRun();
             g.Put({kClose, ctx.ecx, R32(ctx.ecx + kPos)});
@@ -189,8 +278,21 @@ X86_FUNC(sub_0007DF51) {
     uint32_t ar = ctx.ecx, obj = R32(ctx.esp + 4);
     bool loads = false;
     uint32_t loader = R32(ar + kReader), reader = 0;
+    uint32_t seek_reader = 0, seek_saved = 0;
     {
         std::lock_guard l(g.m);
+        if (gs.active && obj && R32(obj + kObjLinker) == ar - 0xAC && (R32(obj + kObjFlags) & kNeedLoad)) {
+            auto it = gs.at.find((uint64_t(PackageName(obj)) << 32) | R32(obj + kObjIndex));
+            if (it != gs.at.end()) {
+                seek_reader = gs.active;
+                seek_saved = gs.cursor[seek_reader];
+                gs.cursor[seek_reader] = it->second;
+                W32(seek_reader + kPos, it->second);
+                gs.hits++;
+            } else {
+                gs.misses++;
+            }
+        }
         if (g.On() && obj && R32(obj + kObjLinker) == ar - 0xAC && (R32(obj + kObjFlags) & kNeedLoad)) {
             loads = true;
             uint32_t idx = R32(obj + kObjIndex);
@@ -204,6 +306,14 @@ X86_FUNC(sub_0007DF51) {
         }
     }
     __imp__sub_0007DF51(ctx, base);
+    if (seek_reader) {
+        std::lock_guard l(g.m);
+        auto it = gs.cursor.find(seek_reader);
+        if (it != gs.cursor.end()) {
+            it->second = seek_saved;
+            W32(seek_reader + kPos, seek_saved);
+        }
+    }
     if (!loads) return;
     std::lock_guard l(g.m);
     g.depth--;
