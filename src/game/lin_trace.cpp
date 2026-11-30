@@ -1,5 +1,5 @@
 // Read tracer for linear (.lin) loading. Off unless SCDA_LIN_TRACE is set: 1 coalesces contiguous reads, 2 logs
-// every Serialize call. Writes <exe>/hdd/lin_trace.bin, fixed 48-byte records (12 x u32, little endian):
+// every Serialize call. SCDA_LIN_TRACE_AT=<flat pos> also logs a guest stack scan for each read covering that pos. Writes <exe>/hdd/lin_trace.bin, fixed 48-byte records (12 x u32, little endian):
 //   1 OPEN    reader, total size, name length, caller, then the UTF-8 name padded to 4 bytes after the record
 //   2 READ    reader, flat pos, len, calls, first u32 read, depth, caller (guest return address; first call of a run)
 //   3 BEGIN   reader, flat pos, object, name hash, class name hash, export index, serial size, package name hash, depth,
@@ -104,6 +104,21 @@ uint32_t PackageName(uint32_t obj) {
     return R32(p + kObjName);
 }
 
+std::string StackScan(uint32_t esp) {  // code-range words on the guest stack (return addresses plus some noise)
+    std::string chain;
+    int found = 0;
+    for (uint32_t sp = esp; sp < esp + 0x2000 && found < 40; sp += 4) {
+        uint32_t v = R32(sp);
+        if (v > 0x11000 && v < 0x4F0000) {
+            char buf[24];
+            snprintf(buf, sizeof buf, " %X@+%X", v, sp - esp);
+            chain += buf;
+            found++;
+        }
+    }
+    return chain;
+}
+
 }  // namespace
 
 // FArchive* FFileManagerXbox::CreateFileReader(const wchar_t* name, DWORD flags, FOutputDevice* error), ret 0xC
@@ -141,6 +156,12 @@ X86_FUNC(sub_00040821) {
     std::lock_guard l(g.m);
     if (!g.On()) return;
     g.last = reader;
+    static const int64_t at = [] {
+        const char* v = std::getenv("SCDA_LIN_TRACE_AT");
+        return v ? std::strtoll(v, nullptr, 0) : -1;
+    }();
+    if (at >= 0 && int64_t(pos) <= at && at < int64_t(pos) + len && len)
+        LOGR("lin trace: read @%u +%u covers %lld, chain%s", pos, len, (long long)at, StackScan(ctx.esp).c_str());
     uint32_t first = 0;
     for (uint32_t i = 0; i < len && i < 4; i++) first |= uint32_t(G<uint8_t>(data + i)) << (8 * i);
     g.Read(reader, pos, len, first, caller);
@@ -212,17 +233,7 @@ X86_FUNC(sub_001DEEA1) {
             }
             uint32_t cls = owner ? R32(owner + kObjClass) : 0;
             if (g.depth == 0) {  // outside any Preload: log the guest call chain (EBP frames) to find the trigger
-                std::string chain;  // code-range words on the guest stack (return addresses and some noise)
-                int found = 0;
-                for (uint32_t sp = ctx.esp; sp < ctx.esp + 0x2000 && found < 40; sp += 4) {
-                    uint32_t v = R32(sp);
-                    if (v > 0x11000 && v < 0x4F0000) {
-                        char buf[24];
-                        snprintf(buf, sizeof buf, " %X@+%X", v, sp - ctx.esp);
-                        chain += buf;
-                        found++;
-                    }
-                }
+                std::string chain = StackScan(ctx.esp);
                 LOGR("lin trace: lazy load outside Preload, lazy %08X owner %08X, caller %X, chain%s", lazy, owner,
                      caller, chain.c_str());
             }
