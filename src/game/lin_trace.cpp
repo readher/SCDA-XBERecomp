@@ -1,7 +1,7 @@
 // Read tracer for linear (.lin) loading. Off unless SCDA_LIN_TRACE is set: 1 coalesces contiguous reads, 2 logs
 // every Serialize call. Writes <exe>/hdd/lin_trace.bin, fixed 48-byte records (12 x u32, little endian):
-//   1 OPEN    reader, total size, name length, then the UTF-8 name padded to 4 bytes after the record
-//   2 READ    reader, flat pos, len, calls, first u32 read, depth
+//   1 OPEN    reader, total size, name length, caller, then the UTF-8 name padded to 4 bytes after the record
+//   2 READ    reader, flat pos, len, calls, first u32 read, depth, caller (guest return address; first call of a run)
 //   3 BEGIN   reader, flat pos, object, name hash, class name hash, export index, serial size, package name hash, depth,
 //             linker, loader
 //   4 END     reader, flat pos, object, depth
@@ -77,14 +77,14 @@ struct Trace {
         fflush(f);
         flushed = std::chrono::steady_clock::now();
     }
-    void Read(uint32_t reader, uint32_t pos, uint32_t len, uint32_t first) {
+    void Read(uint32_t reader, uint32_t pos, uint32_t len, uint32_t first, uint32_t caller) {
         if (mode == 1 && pending && run[1] == reader && run[2] + run[3] == pos && run[6] == uint32_t(depth)) {
             run[3] += len;
             run[4]++;
             return;
         }
         FlushRun();
-        uint32_t r[kRec] = {kRead, reader, pos, len, 1, first, uint32_t(depth)};
+        uint32_t r[kRec] = {kRead, reader, pos, len, 1, first, uint32_t(depth), caller};
         std::copy(r, r + kRec, run);
         pending = true;
         if (mode == 2) FlushRun();
@@ -106,7 +106,7 @@ uint32_t PackageName(uint32_t obj) {
 // FArchive* FFileManagerXbox::CreateFileReader(const wchar_t* name, DWORD flags, FOutputDevice* error), ret 0xC
 X86_EXTERN_FUNC(__imp__sub_0004023A);
 X86_FUNC(sub_0004023A) {
-    uint32_t name = R32(ctx.esp + 4);
+    uint32_t name = R32(ctx.esp + 4), caller = R32(ctx.esp);
     __imp__sub_0004023A(ctx, base);
     uint32_t reader = ctx.eax;
     if (!reader || R32(reader) != kCompressedVtbl) return;
@@ -119,7 +119,7 @@ X86_FUNC(sub_0004023A) {
         s += c < 0x80 ? char(c) : '?';
     }
     g.FlushRun();
-    g.Put({kOpen, reader, R32(reader + kSize), uint32_t(s.size())});
+    g.Put({kOpen, reader, R32(reader + kSize), uint32_t(s.size()), caller});
     s.resize((s.size() + 3) & ~size_t(3), '\0');
     for (size_t i = 0; i < s.size(); i += 4) {
         uint32_t w;
@@ -132,14 +132,15 @@ X86_FUNC(sub_0004023A) {
 // void CompressedFileReader::Serialize(void* data, int len), ret 8
 X86_EXTERN_FUNC(__imp__sub_00040821);
 X86_FUNC(sub_00040821) {
-    uint32_t reader = ctx.ecx, data = R32(ctx.esp + 4), len = R32(ctx.esp + 8), pos = R32(reader + kPos);
+    uint32_t reader = ctx.ecx, data = R32(ctx.esp + 4), len = R32(ctx.esp + 8), pos = R32(reader + kPos),
+             caller = R32(ctx.esp);
     __imp__sub_00040821(ctx, base);
     std::lock_guard l(g.m);
     if (!g.On()) return;
     g.last = reader;
     uint32_t first = 0;
     for (uint32_t i = 0; i < len && i < 4; i++) first |= uint32_t(G<uint8_t>(data + i)) << (8 * i);
-    g.Read(reader, pos, len, first);
+    g.Read(reader, pos, len, first, caller);
 }
 
 // CompressedFileReader scalar deleting destructor, ret 4
