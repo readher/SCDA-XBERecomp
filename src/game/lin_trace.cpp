@@ -8,6 +8,8 @@
 // The linker's loader ([+0x450]) is a per-linker wrapper, so BEGIN/END take the reader and position of the last
 // CompressedFileReader that served a read.
 //   5 CLOSE   reader, flat pos
+//   6 LAZY    reader, flat pos, lazy array, SavedPos, caller, owner object, owner name hash, owner class hash, mip
+//             index, depth (TLazyArray::Load, sub_001DEEA1; owner = the object whose Mips TArray at +0xB8 holds it)
 // Hooks: FFileManagerXbox::CreateFileReader (sub_0004023A) names each reader; CompressedFileReader::Serialize
 // (sub_00040821, the flat position is this+0x48 and is bumped by len on entry) and its destructor (sub_00040B00);
 // ULinkerLoad::Preload (sub_0007DF51, ecx = the linker's FArchive part, reader at +0x450, export map data at -0x20,
@@ -29,7 +31,8 @@ using namespace kernel;
 namespace {
 
 constexpr size_t kRec = 12;
-enum : uint32_t { kOpen = 1, kRead = 2, kBegin = 3, kEnd = 4, kClose = 5 };
+enum : uint32_t { kOpen = 1, kRead = 2, kBegin = 3, kEnd = 4, kClose = 5, kLazy = 6 };
+constexpr uint32_t kGObjObjects = 0x6012D4, kMips = 0xB8, kMipSize = 0x24, kMipLazy = 0xC;
 constexpr uint32_t kCompressedVtbl = 0x4F6940, kPos = 0x48, kSize = 0x44;
 constexpr uint32_t kReader = 0x450, kExportData = 0x20, kExportSize = 0x24, kSerialSize = 0x14;
 constexpr uint32_t kObjLinker = 0x10, kObjIndex = 0x14, kObjOuter = 0x18, kObjFlags = 0x1C, kObjName = 0x20,
@@ -185,4 +188,48 @@ X86_FUNC(sub_0007DF51) {
     reader = g.last;
     g.Put({kEnd, reader, reader ? R32(reader + kPos) : 0, obj, uint32_t(g.depth)});
     if (g.depth == 0) g.Write();
+}
+
+// void TLazyArray::Load(), thiscall, no args. In linear mode its Seek is a no-op, so the array is read from wherever
+// the stream is when Load runs, outside any Preload.
+X86_EXTERN_FUNC(__imp__sub_001DEEA1);
+X86_FUNC(sub_001DEEA1) {
+    uint32_t lazy = ctx.ecx, caller = R32(ctx.esp);
+    {
+        std::lock_guard l(g.m);
+        if (g.On() && int32_t(R32(lazy + 8)) > 0) {
+            uint32_t owner = 0, mip = 0;
+            uint32_t objs = R32(kGObjObjects), n = R32(kGObjObjects + 4);
+            for (uint32_t i = 0; i < n && !owner; i++) {
+                uint32_t o = R32(objs + 4 * i);
+                if (!o) continue;
+                uint32_t data = R32(o + kMips), num = R32(o + kMips + 4);
+                if (num && num < 32 && lazy >= data + kMipLazy && lazy < data + num * kMipSize &&
+                    (lazy - data - kMipLazy) % kMipSize == 0) {
+                    owner = o;
+                    mip = (lazy - data) / kMipSize;
+                }
+            }
+            uint32_t cls = owner ? R32(owner + kObjClass) : 0;
+            if (g.depth == 0) {  // outside any Preload: log the guest call chain (EBP frames) to find the trigger
+                std::string chain;  // code-range words on the guest stack (return addresses and some noise)
+                int found = 0;
+                for (uint32_t sp = ctx.esp; sp < ctx.esp + 0x2000 && found < 40; sp += 4) {
+                    uint32_t v = R32(sp);
+                    if (v > 0x11000 && v < 0x4F0000) {
+                        char buf[24];
+                        snprintf(buf, sizeof buf, " %X@+%X", v, sp - ctx.esp);
+                        chain += buf;
+                        found++;
+                    }
+                }
+                LOGR("lin trace: lazy load outside Preload, lazy %08X owner %08X, caller %X, chain%s", lazy, owner,
+                     caller, chain.c_str());
+            }
+            g.FlushRun();
+            g.Put({kLazy, g.last, g.last ? R32(g.last + kPos) : 0, lazy, R32(lazy + 8), caller, owner,
+                   owner ? R32(owner + kObjName) : 0, cls ? R32(cls + kObjName) : 0, mip, uint32_t(g.depth)});
+        }
+    }
+    __imp__sub_001DEEA1(ctx, base);
 }
